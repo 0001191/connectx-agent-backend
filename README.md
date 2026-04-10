@@ -1,6 +1,6 @@
 ---
 title: ConnectX Agent Arena
-emoji: game_die
+emoji: 🎲
 colorFrom: blue
 colorTo: green
 sdk: docker
