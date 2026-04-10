@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: connectx-agent-backend
+    runtime: python
+    plan: free
+    rootDir: .
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: GAME_TTL_SECONDS
+        value: 21600
+      - key: MAX_GAMES
+        value: 2048
