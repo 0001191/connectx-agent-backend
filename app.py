@@ -97,7 +97,7 @@ def create_app():
         with GAMES_LOCK:
             active_games = len(GAMES)
             thinking_games = sum(1 for game in GAMES.values() if game.ai_status == "thinking")
-            recent_games = [build_admin_game_payload(game_id, game, include_board=False) for game_id, game in sorted(GAMES.items(), key=lambda item: item[1].updated_at, reverse=True)[:12]]
+            recent_games = [build_admin_summary_payload(game_id, game, include_board=False) for game_id, game in sorted(GAMES.items(), key=lambda item: item[1].updated_at, reverse=True)[:12]]
         return jsonify(
             {
                 "status": "ok",
@@ -111,14 +111,14 @@ def create_app():
     @app.get("/api/admin/games")
     def admin_games():
         with GAMES_LOCK:
-            games = [build_admin_game_payload(game_id, game, include_board=True) for game_id, game in sorted(GAMES.items(), key=lambda item: item[1].updated_at, reverse=True)]
+            games = [build_admin_summary_payload(game_id, game, include_board=True) for game_id, game in sorted(GAMES.items(), key=lambda item: item[1].updated_at, reverse=True)]
         return jsonify({"games": games, "count": len(games)})
 
     @app.get("/api/admin/games/<game_id>")
     def admin_game(game_id: str):
         with GAMES_LOCK:
             game = get_game(game_id)
-            payload = build_admin_game_payload(game_id, game, include_board=True)
+            payload = build_admin_detail_payload(game_id, game)
         return jsonify(payload)
 
     @app.post("/api/new-game")
@@ -398,7 +398,38 @@ def build_payload(game_id: str, game: GameState) -> Dict[str, object]:
     }
 
 
-def build_admin_game_payload(game_id: str, game: GameState, include_board: bool) -> Dict[str, object]:
+def build_admin_summary_payload(game_id: str, game: GameState, include_board: bool) -> Dict[str, object]:
+    payload = {
+        "game_id": game_id,
+        "human_mark": game.human_mark,
+        "ai_mark": game.ai_mark,
+        "turn": game.turn,
+        "done": game.done,
+        "winner": game.winner,
+        "message": game.message,
+        "move_count": game.move_count,
+        "last_move": game.last_move,
+        "updated_at": game.updated_at,
+        "created_at": game.created_at,
+        "ai_status": game.ai_status,
+        "ai_search": {
+            "phase": game.ai_search.phase,
+            "elapsed_ms": game.ai_search.elapsed_ms,
+            "best_move": game.ai_search.best_move,
+            "selected_move": game.ai_search.selected_move,
+            "depth": game.ai_search.depth,
+            "node_count": game.ai_search.node_count,
+            "reason": game.ai_search.reason,
+            "candidate_moves": game.ai_search.candidate_moves[:4],
+        },
+    }
+    if include_board:
+        payload["board"] = game.board
+        payload["winning_cells"] = game.winning_cells
+    return payload
+
+
+def build_admin_detail_payload(game_id: str, game: GameState) -> Dict[str, object]:
     payload = {
         "game_id": game_id,
         "human_mark": game.human_mark,
@@ -426,10 +457,9 @@ def build_admin_game_payload(game_id: str, game: GameState, include_board: bool)
             "trace": game.ai_search.trace,
         },
         "ai_history": game.ai_history,
+        "board": game.board,
+        "winning_cells": game.winning_cells,
     }
-    if include_board:
-        payload["board"] = game.board
-        payload["winning_cells"] = game.winning_cells
     return payload
 
 
