@@ -43,6 +43,9 @@ class ConnectXEngine:
         self.node_count = 0
         self.deadline = 0.0
         self.last_completed_move = None
+        self.last_completed_depth = 0
+        self.search_trace = []
+        self.search_observer = None
 
     def _build_line_masks(self):
         lines = []
@@ -70,6 +73,13 @@ class ConnectXEngine:
                 weights[bit] = weights.get(bit, 0) + 1
                 bitboard ^= bit
         return weights
+
+    def _emit_progress(self, event):
+        if self.search_observer is not None:
+            try:
+                self.search_observer(dict(event))
+            except Exception:
+                pass
 
     def reset_if_new_game(self, move_count):
         if move_count <= 1 or len(self.tt) > 350000:
@@ -195,6 +205,19 @@ class ConnectXEngine:
         scored.sort(reverse=True)
         return [(col, move_bit) for _, col, move_bit in scored]
 
+    def heuristic_candidates(self, position, mask, limit=4):
+        possible = self.possible_mask(mask)
+        ordered = self.order_moves(position, mask, possible, None)
+        results = []
+        for col, move_bit in ordered[:limit]:
+            results.append(
+                {
+                    "column": col,
+                    "heuristic": self.static_move_score(position, mask, col, move_bit),
+                }
+            )
+        return results
+
     def evaluate_position(self, position, mask):
         opponent = mask ^ position
         immediate_us = self.count_bits(self.winning_positions(position, mask) & self.possible_mask(mask))
@@ -293,27 +316,64 @@ class ConnectXEngine:
         self.deadline = time.perf_counter() + time_limit
         self.node_count = 0
         self.last_completed_move = None
+        self.last_completed_depth = 0
+        self.search_trace = []
+        started_at = time.perf_counter()
 
         legal = self.legal_columns(mask)
         if not legal:
             return 0
         if move_count == 0 and self.center_column in legal:
+            self.last_completed_move = self.center_column
             return self.center_column
 
         best_move = legal[0]
         depth = 1
         alpha = LOSS_SCORE
         beta = WIN_SCORE
+        heuristic = self.heuristic_candidates(position, mask)
+        self._emit_progress(
+            {
+                "phase": "start",
+                "depth": 0,
+                "best_move": best_move,
+                "node_count": 0,
+                "elapsed_ms": 0,
+                "heuristic_candidates": heuristic,
+            }
+        )
         while depth <= 18:
             try:
                 score, move = self.negamax(position, mask, depth, alpha, beta)
                 if move is not None:
                     best_move = move
                     self.last_completed_move = move
+                self.last_completed_depth = depth
+                event = {
+                    "phase": "depth_complete",
+                    "depth": depth,
+                    "best_move": self.last_completed_move if self.last_completed_move is not None else best_move,
+                    "score": score,
+                    "node_count": self.node_count,
+                    "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 1),
+                    "heuristic_candidates": heuristic,
+                }
+                self.search_trace.append(event)
+                self._emit_progress(event)
                 if abs(score) >= WIN_SCORE - self.size:
                     break
                 depth += 1
             except SearchTimeout:
+                self._emit_progress(
+                    {
+                        "phase": "timeout",
+                        "depth": self.last_completed_depth,
+                        "best_move": self.last_completed_move if self.last_completed_move is not None else best_move,
+                        "node_count": self.node_count,
+                        "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 1),
+                        "heuristic_candidates": heuristic,
+                    }
+                )
                 break
 
         return self.last_completed_move if self.last_completed_move is not None else best_move
@@ -333,6 +393,14 @@ class ConnectXEngine:
         move_count = self.count_bits(current | opponent)
         return current, current | opponent, move_count
 
+    def latest_summary(self):
+        return {
+            "last_completed_move": self.last_completed_move,
+            "last_completed_depth": self.last_completed_depth,
+            "node_count": self.node_count,
+            "search_trace": list(self.search_trace),
+        }
+
 
 _ENGINE_CACHE = {}
 
@@ -346,32 +414,73 @@ def _engine(config):
     return engine
 
 
-def agent(observation, configuration):
-    engine = _engine(configuration)
-    winning_move = engine.board_immediate_win(observation.board, observation.mark)
-    if winning_move is not None:
-        return winning_move
-
-    opponent_mark = 1 if observation.mark == 2 else 2
-    blocking_move = engine.board_immediate_win(observation.board, opponent_mark)
-    if blocking_move is not None:
-        return blocking_move
-
-    position, mask, move_count = engine.board_to_bitboards(observation.board, observation.mark)
-    engine.reset_if_new_game(move_count)
-
-    # Tight time control matters more than a tiny amount of extra depth on Kaggle.
-    time_limit = DEFAULT_TIME_LIMIT
-    if move_count >= 24:
-        time_limit = 1.75
-    elif move_count <= 6:
-        time_limit = 1.55
-
-    move = engine.choose_move(position, mask, move_count, time_limit)
-    if engine.can_play(mask, move):
+def _finalize_with_fallback(engine, mask, move):
+    if move is not None and engine.can_play(mask, move):
         return move
-
     for col in engine.center_order:
         if engine.can_play(mask, col):
             return col
     return 0
+
+
+def agent(observation, configuration, observer=None, return_info=False):
+    engine = _engine(configuration)
+    engine.search_observer = observer
+    started_at = time.perf_counter()
+
+    try:
+        winning_move = engine.board_immediate_win(observation.board, observation.mark)
+        if winning_move is not None:
+            info = {
+                "reason": "immediate_win",
+                "selected_move": winning_move,
+                "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 1),
+                "depth": 0,
+                "node_count": 0,
+                "candidate_moves": [{"column": winning_move, "tag": "winning"}],
+                "search_trace": [],
+            }
+            if observer is not None:
+                observer({"phase": "immediate_win", "best_move": winning_move, "elapsed_ms": info["elapsed_ms"]})
+            return (winning_move, info) if return_info else winning_move
+
+        opponent_mark = 1 if observation.mark == 2 else 2
+        blocking_move = engine.board_immediate_win(observation.board, opponent_mark)
+        if blocking_move is not None:
+            info = {
+                "reason": "forced_block",
+                "selected_move": blocking_move,
+                "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 1),
+                "depth": 0,
+                "node_count": 0,
+                "candidate_moves": [{"column": blocking_move, "tag": "block"}],
+                "search_trace": [],
+            }
+            if observer is not None:
+                observer({"phase": "forced_block", "best_move": blocking_move, "elapsed_ms": info["elapsed_ms"]})
+            return (blocking_move, info) if return_info else blocking_move
+
+        position, mask, move_count = engine.board_to_bitboards(observation.board, observation.mark)
+        engine.reset_if_new_game(move_count)
+
+        time_limit = DEFAULT_TIME_LIMIT
+        if move_count >= 24:
+            time_limit = 1.75
+        elif move_count <= 6:
+            time_limit = 1.55
+
+        move = engine.choose_move(position, mask, move_count, time_limit)
+        move = _finalize_with_fallback(engine, mask, move)
+        summary = engine.latest_summary()
+        info = {
+            "reason": "search",
+            "selected_move": move,
+            "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 1),
+            "depth": summary["last_completed_depth"],
+            "node_count": summary["node_count"],
+            "candidate_moves": summary["search_trace"][-1]["heuristic_candidates"] if summary["search_trace"] else [],
+            "search_trace": summary["search_trace"],
+        }
+        return (move, info) if return_info else move
+    finally:
+        engine.search_observer = None

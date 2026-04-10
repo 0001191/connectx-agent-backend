@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+import psutil
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
@@ -19,6 +20,9 @@ HUMAN = 1
 AI = 2
 MAX_GAMES = int(os.environ.get("MAX_GAMES", "2048"))
 GAME_TTL_SECONDS = int(os.environ.get("GAME_TTL_SECONDS", "21600"))
+SERVER_STARTED_AT = time.time()
+PROCESS = psutil.Process(os.getpid())
+_LAST_NET = {"bytes_sent": 0, "bytes_recv": 0, "timestamp": time.time()}
 
 
 @dataclass
@@ -26,6 +30,21 @@ class Config:
     columns: int = COLS
     rows: int = ROWS
     inarow: int = INAROW
+
+
+@dataclass
+class SearchSnapshot:
+    phase: str = "idle"
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    elapsed_ms: float = 0.0
+    best_move: Optional[int] = None
+    selected_move: Optional[int] = None
+    depth: int = 0
+    node_count: int = 0
+    reason: str = "idle"
+    candidate_moves: List[Dict[str, object]] = field(default_factory=list)
+    trace: List[Dict[str, object]] = field(default_factory=list)
 
 
 @dataclass
@@ -41,11 +60,15 @@ class GameState:
     last_move: Optional[Dict[str, int | str]] = None
     move_count: int = 0
     updated_at: float = field(default_factory=time.time)
+    created_at: float = field(default_factory=time.time)
+    ai_status: str = "idle"
+    ai_search: SearchSnapshot = field(default_factory=SearchSnapshot)
+    ai_history: List[Dict[str, object]] = field(default_factory=list)
 
 
 CFG = Config()
 GAMES: Dict[str, GameState] = {}
-GAMES_LOCK = threading.Lock()
+GAMES_LOCK = threading.RLock()
 
 
 def create_app():
@@ -69,13 +92,43 @@ def create_app():
     def health():
         return jsonify({"status": "ok", "games": len(GAMES)})
 
+    @app.get("/api/admin/overview")
+    def admin_overview():
+        with GAMES_LOCK:
+            active_games = len(GAMES)
+            thinking_games = sum(1 for game in GAMES.values() if game.ai_status == "thinking")
+            recent_games = [build_admin_game_payload(game_id, game, include_board=False) for game_id, game in sorted(GAMES.items(), key=lambda item: item[1].updated_at, reverse=True)[:12]]
+        return jsonify(
+            {
+                "status": "ok",
+                "server": collect_system_metrics(),
+                "active_games": active_games,
+                "thinking_games": thinking_games,
+                "recent_games": recent_games,
+            }
+        )
+
+    @app.get("/api/admin/games")
+    def admin_games():
+        with GAMES_LOCK:
+            games = [build_admin_game_payload(game_id, game, include_board=True) for game_id, game in sorted(GAMES.items(), key=lambda item: item[1].updated_at, reverse=True)]
+        return jsonify({"games": games, "count": len(games)})
+
+    @app.get("/api/admin/games/<game_id>")
+    def admin_game(game_id: str):
+        with GAMES_LOCK:
+            game = get_game(game_id)
+            payload = build_admin_game_payload(game_id, game, include_board=True)
+        return jsonify(payload)
+
     @app.post("/api/new-game")
     def new_game():
         data = request.get_json(silent=True) or {}
         human_mark = HUMAN if data.get("human_mark") != AI else AI
         with GAMES_LOCK:
             game_id, game = create_game(human_mark)
-        return jsonify(build_payload(game_id, game))
+            payload = build_payload(game_id, game)
+        return jsonify(payload)
 
     @app.get("/api/state/<game_id>")
     def state(game_id: str):
@@ -102,6 +155,8 @@ def create_app():
                 return jsonify({"error": "Game is already over.", **build_payload(game_id, game)}), 400
             if game.turn != game.human_mark:
                 return jsonify({"error": "It is not your turn.", **build_payload(game_id, game)}), 400
+            if game.ai_status == "thinking":
+                return jsonify({"error": "AI is still thinking.", **build_payload(game_id, game)}), 400
             if not is_legal_move(game.board, column):
                 return jsonify({"error": "That column is full or invalid.", **build_payload(game_id, game)}), 400
 
@@ -119,8 +174,27 @@ def create_app():
                 return jsonify(build_payload(game_id, game))
             if game.turn != game.ai_mark:
                 return jsonify({"error": "It is not AI's turn.", **build_payload(game_id, game)}), 400
+            if game.ai_status == "thinking":
+                return jsonify({"error": "AI is already thinking.", **build_payload(game_id, game)}), 400
+            prepare_ai_search(game)
 
-            play_ai_turn(game)
+        move_result = run_ai_search(game_id)
+
+        with GAMES_LOCK:
+            game = get_game(game_id)
+            if move_result["selected_move"] is None:
+                complete_ai_search(game, move_result)
+                return jsonify({"error": "AI did not produce a move.", **build_payload(game_id, game)}), 500
+
+            ai_column = int(move_result["selected_move"])
+            if not is_legal_move(game.board, ai_column):
+                legal_columns = [col for col in range(COLS) if is_legal_move(game.board, col)]
+                ai_column = legal_columns[0]
+            ai_row = apply_move(game.board, ai_column, game.ai_mark)
+            game.last_move = {"player": "ai", "column": ai_column, "row": ai_row}
+            finalize_after_move(game, game.ai_mark, ai_column, ai_row)
+            move_result["selected_move"] = ai_column
+            complete_ai_search(game, move_result)
             payload = build_payload(game_id, game)
         return jsonify(payload)
 
@@ -142,6 +216,8 @@ def create_game(human_mark: int) -> Tuple[str, GameState]:
         turn=HUMAN,
         message="Your move." if human_mark == HUMAN else "AI is thinking...",
     )
+    if human_mark == AI:
+        game.ai_status = "ready"
     GAMES[game_id] = game
     return game_id, game
 
@@ -234,15 +310,73 @@ def finalize_after_move(game: GameState, mark: int, column: int, row: int):
     game.message = "Your move." if next_turn == game.human_mark else "AI is thinking..."
 
 
-def play_ai_turn(game: GameState):
-    obs = type("Obs", (), {"board": game.board[:], "mark": game.ai_mark})
-    ai_column = submission.agent(obs, CFG)
-    if not is_legal_move(game.board, ai_column):
-        legal_columns = [col for col in range(COLS) if is_legal_move(game.board, col)]
-        ai_column = legal_columns[0]
-    ai_row = apply_move(game.board, ai_column, game.ai_mark)
-    game.last_move = {"player": "ai", "column": ai_column, "row": ai_row}
-    finalize_after_move(game, game.ai_mark, ai_column, ai_row)
+def prepare_ai_search(game: GameState):
+    now = time.time()
+    game.ai_status = "thinking"
+    game.ai_search = SearchSnapshot(phase="starting", started_at=now, reason="search")
+    game.message = "AI is thinking..."
+    touch(game)
+
+
+def update_ai_progress(game_id: str, event: Dict[str, object]):
+    with GAMES_LOCK:
+        game = GAMES.get(game_id)
+        if game is None:
+            return
+        game.ai_status = "thinking"
+        game.ai_search.phase = str(event.get("phase", game.ai_search.phase))
+        if event.get("best_move") is not None:
+            game.ai_search.best_move = int(event["best_move"])
+        if event.get("depth") is not None:
+            game.ai_search.depth = int(event["depth"])
+        if event.get("node_count") is not None:
+            game.ai_search.node_count = int(event["node_count"])
+        if event.get("elapsed_ms") is not None:
+            game.ai_search.elapsed_ms = float(event["elapsed_ms"])
+        if event.get("heuristic_candidates") is not None:
+            game.ai_search.candidate_moves = list(event["heuristic_candidates"])
+        game.ai_search.trace.append(dict(event))
+        game.ai_search.trace = game.ai_search.trace[-24:]
+        touch(game)
+
+
+def run_ai_search(game_id: str) -> Dict[str, object]:
+    with GAMES_LOCK:
+        game = get_game(game_id)
+        board = game.board[:]
+        ai_mark = game.ai_mark
+    obs = type("Obs", (), {"board": board, "mark": ai_mark})
+    move, info = submission.agent(obs, CFG, observer=lambda event: update_ai_progress(game_id, event), return_info=True)
+    return info
+
+
+def complete_ai_search(game: GameState, info: Dict[str, object]):
+    now = time.time()
+    game.ai_status = "idle"
+    game.ai_search.phase = "finished"
+    game.ai_search.finished_at = now
+    game.ai_search.elapsed_ms = float(info.get("elapsed_ms", game.ai_search.elapsed_ms))
+    game.ai_search.selected_move = int(info["selected_move"]) if info.get("selected_move") is not None else None
+    game.ai_search.best_move = int(info["selected_move"]) if info.get("selected_move") is not None else game.ai_search.best_move
+    game.ai_search.depth = int(info.get("depth", game.ai_search.depth))
+    game.ai_search.node_count = int(info.get("node_count", game.ai_search.node_count))
+    game.ai_search.reason = str(info.get("reason", game.ai_search.reason))
+    game.ai_search.candidate_moves = list(info.get("candidate_moves", game.ai_search.candidate_moves))
+    trace = info.get("search_trace")
+    if isinstance(trace, list):
+        game.ai_search.trace = list(trace)[-24:]
+    history_entry = {
+        "finished_at": now,
+        "selected_move": game.ai_search.selected_move,
+        "depth": game.ai_search.depth,
+        "node_count": game.ai_search.node_count,
+        "elapsed_ms": game.ai_search.elapsed_ms,
+        "reason": game.ai_search.reason,
+        "candidate_moves": game.ai_search.candidate_moves,
+    }
+    game.ai_history.append(history_entry)
+    game.ai_history = game.ai_history[-16:]
+    touch(game)
 
 
 def build_payload(game_id: str, game: GameState) -> Dict[str, object]:
@@ -260,6 +394,69 @@ def build_payload(game_id: str, game: GameState) -> Dict[str, object]:
         "message": game.message,
         "last_move": game.last_move,
         "move_count": game.move_count,
+        "ai_status": game.ai_status,
+    }
+
+
+def build_admin_game_payload(game_id: str, game: GameState, include_board: bool) -> Dict[str, object]:
+    payload = {
+        "game_id": game_id,
+        "human_mark": game.human_mark,
+        "ai_mark": game.ai_mark,
+        "turn": game.turn,
+        "done": game.done,
+        "winner": game.winner,
+        "message": game.message,
+        "move_count": game.move_count,
+        "last_move": game.last_move,
+        "updated_at": game.updated_at,
+        "created_at": game.created_at,
+        "ai_status": game.ai_status,
+        "ai_search": {
+            "phase": game.ai_search.phase,
+            "started_at": game.ai_search.started_at,
+            "finished_at": game.ai_search.finished_at,
+            "elapsed_ms": game.ai_search.elapsed_ms,
+            "best_move": game.ai_search.best_move,
+            "selected_move": game.ai_search.selected_move,
+            "depth": game.ai_search.depth,
+            "node_count": game.ai_search.node_count,
+            "reason": game.ai_search.reason,
+            "candidate_moves": game.ai_search.candidate_moves,
+            "trace": game.ai_search.trace,
+        },
+        "ai_history": game.ai_history,
+    }
+    if include_board:
+        payload["board"] = game.board
+        payload["winning_cells"] = game.winning_cells
+    return payload
+
+
+def collect_system_metrics():
+    now = time.time()
+    net = psutil.net_io_counters()
+    last_timestamp = _LAST_NET["timestamp"]
+    elapsed = max(now - last_timestamp, 1e-6)
+    sent_rate = (net.bytes_sent - _LAST_NET["bytes_sent"]) / elapsed
+    recv_rate = (net.bytes_recv - _LAST_NET["bytes_recv"]) / elapsed
+    _LAST_NET.update({"bytes_sent": net.bytes_sent, "bytes_recv": net.bytes_recv, "timestamp": now})
+
+    mem = psutil.virtual_memory()
+    process_mem = PROCESS.memory_info()
+    return {
+        "uptime_seconds": round(now - SERVER_STARTED_AT, 1),
+        "process_pid": PROCESS.pid,
+        "process_threads": PROCESS.num_threads(),
+        "process_rss_mb": round(process_mem.rss / (1024 * 1024), 2),
+        "cpu_percent": psutil.cpu_percent(interval=None),
+        "memory_percent": mem.percent,
+        "memory_used_mb": round(mem.used / (1024 * 1024), 2),
+        "memory_available_mb": round(mem.available / (1024 * 1024), 2),
+        "net_bytes_sent": net.bytes_sent,
+        "net_bytes_recv": net.bytes_recv,
+        "net_send_bytes_per_sec": round(sent_rate, 1),
+        "net_recv_bytes_per_sec": round(recv_rate, 1),
     }
 
 
@@ -288,4 +485,4 @@ def handle_not_found(error: NotFoundError):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "7860"))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
